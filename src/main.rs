@@ -80,6 +80,7 @@ enum Commands {
     /// 模拟按下并释放按键或组合键（如 enter、ctrl+c、ctrl+shift+t、volup）
     Key {
         /// 按键或组合键表达式
+        #[arg(allow_hyphen_values = true)]
         combo: String,
 
         /// 按住时长（毫秒）
@@ -90,6 +91,7 @@ enum Commands {
     /// 逐字符模拟键入 ASCII 文本
     Type {
         /// 要输入的文本（US 键盘 ASCII 字符）
+        #[arg(allow_hyphen_values = true)]
         text: String,
 
         /// 输入完成后额外按一次 Enter
@@ -330,7 +332,8 @@ fn main() -> Result<()> {
 }
 
 fn handle_init(cli: &Cli, cfg_path: &Path, force: bool, token_name: &str) -> Result<()> {
-    if cfg_path.exists() && !force {
+    // 使用 symlink_metadata 检查路径存在性，避免悬空符号链接绕过防覆写保护
+    if cfg_path.symlink_metadata().is_ok() && !force {
         bail!(
             "配置文件已存在: {}（如需重新初始化请追加 --force）",
             cfg_path.display()
@@ -453,7 +456,10 @@ fn handle_mouse(dev: &mut Ch9329Device, cfg: &AppConfig, action: &MouseCommands)
         } => {
             let mask = button.mask();
             let hold = Duration::from_millis(hold_ms.unwrap_or(cfg.key_hold_ms));
-            dev.send_mouse_rel(mask, 0, 0, 0)?;
+            if let Err(err) = dev.send_mouse_rel(mask, 0, 0, 0) {
+                let _ = dev.send_mouse_rel(MOUSE_BTN_NONE, 0, 0, 0);
+                return Err(err);
+            }
             if !hold.is_zero() {
                 thread::sleep(hold);
             }
@@ -471,7 +477,10 @@ fn handle_mouse(dev: &mut Ch9329Device, cfg: &AppConfig, action: &MouseCommands)
             let gap = Duration::from_millis(cfg.key_gap_ms);
             let clicks = if *double { 2 } else { 1 };
             for i in 0..clicks {
-                dev.send_mouse_rel(button.mask(), 0, 0, 0)?;
+                if let Err(err) = dev.send_mouse_rel(button.mask(), 0, 0, 0) {
+                    let _ = dev.send_mouse_rel(MOUSE_BTN_NONE, 0, 0, 0);
+                    return Err(err);
+                }
                 if !hold.is_zero() {
                     thread::sleep(hold);
                 }
@@ -491,14 +500,20 @@ fn handle_mouse(dev: &mut Ch9329Device, cfg: &AppConfig, action: &MouseCommands)
 fn trigger_key_action(dev: &mut Ch9329Device, action: &KeyAction, hold: Duration) -> Result<()> {
     match action {
         KeyAction::Standard { modifier, keys } => {
-            dev.send_keyboard(*modifier, *keys)?;
+            if let Err(err) = dev.send_keyboard(*modifier, *keys) {
+                let _ = dev.release_keyboard();
+                return Err(err);
+            }
             if !hold.is_zero() {
                 thread::sleep(hold);
             }
             dev.release_keyboard()
         }
         KeyAction::Media(mask) => {
-            dev.send_media(*mask)?;
+            if let Err(err) = dev.send_media(*mask) {
+                let _ = dev.release_media();
+                return Err(err);
+            }
             if !hold.is_zero() {
                 thread::sleep(hold);
             }
@@ -568,6 +583,34 @@ mod tests {
                 assert_eq!(dy, 0);
                 assert_eq!(button, Some(MouseButton::Left));
             }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_refuses_to_overwrite_dangling_symlink_without_force() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nonexistent.toml");
+        let link = dir.path().join("config.toml");
+        symlink(&target, &link).unwrap();
+
+        let cli = Cli::try_parse_from(["usb-hid-cli", "init"]).unwrap();
+        assert!(handle_init(&cli, &link, false, "default").is_err());
+    }
+
+    #[test]
+    fn parse_hyphen_key_and_type_text() {
+        let cli_key = Cli::try_parse_from(["usb-hid-cli", "key", "-"]).unwrap();
+        match cli_key.command {
+            Commands::Key { combo, .. } => assert_eq!(combo, "-"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli_type = Cli::try_parse_from(["usb-hid-cli", "type", "-100"]).unwrap();
+        match cli_type.command {
+            Commands::Type { text, .. } => assert_eq!(text, "-100"),
             other => panic!("unexpected command: {other:?}"),
         }
     }

@@ -9,6 +9,8 @@ pub const BROADCAST_ADDR: u8 = 0xFF;
 
 /// 单次命令等待响应时的接收缓冲上限，防止故障串口持续吐噪声导致内存无界增长
 const MAX_RX_BUF_LEN: usize = 4096;
+/// CH9329/CH9329F 单帧响应数据区上限（标准配置响应为 50 字节，预留 64 字节）
+const MAX_RESP_DATA_LEN: usize = 64;
 
 pub const CMD_GET_INFO: u8 = 0x01;
 pub const CMD_SEND_KB_GENERAL_DATA: u8 = 0x02;
@@ -93,46 +95,55 @@ pub fn checksum(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))
 }
 
-/// 从接收缓冲中提取下一条校验通过的响应帧，支持跳过杂散字节与伪帧头 57 AB 重同步；
-/// 返回 `Some(frame)` 时会从 `buf` 中移除已消费字节，`bad_checksums` 记录跳过的校验失败次数。
-pub fn pop_response_frame(buf: &mut Vec<u8>, bad_checksums: &mut usize) -> Option<ResponseFrame> {
+/// 从接收缓冲中提取下一条匹配目标地址与命令特征且校验通过的响应帧；
+/// 支持跳过杂散字节、错误地址帧以及带任意 LEN 的伪帧头 57 AB 重同步。
+pub fn pop_response_frame(
+    buf: &mut Vec<u8>,
+    expected_addr: u8,
+    expected_cmd: u8,
+    bad_checksums: &mut usize,
+) -> Option<ResponseFrame> {
+    let ok_cmd = expected_cmd | 0x80;
     let mut cursor = 0usize;
+    let mut earliest_pending: Option<usize> = None;
+
     while cursor + 1 < buf.len() {
         let Some(rel) = buf[cursor..].windows(2).position(|w| w == FRAME_HEAD) else {
-            // 保留末尾可能属于下一个帧头的单字节 0x57
-            let keep_from = if buf.last() == Some(&FRAME_HEAD[0]) {
-                buf.len() - 1
-            } else {
-                buf.len()
-            };
-            buf.drain(..keep_from);
-            return None;
+            break;
         };
 
         let start = cursor + rel;
         let slice = &buf[start..];
         if slice.len() < 6 {
-            if start > 0 {
-                buf.drain(..start);
-            }
-            return None;
+            earliest_pending.get_or_insert(start);
+            break;
         }
 
+        let addr = slice[2];
+        let cmd = slice[3];
         let len = slice[4] as usize;
+        let header_plausible = addr_matches(expected_addr, addr)
+            && (cmd == ok_cmd || (cmd & 0xC0) == 0xC0)
+            && len <= MAX_RESP_DATA_LEN;
+        if !header_plausible {
+            cursor = start + 1;
+            continue;
+        }
+
         let total = 5 + len + 1;
         if slice.len() < total {
-            if start > 0 {
-                buf.drain(..start);
-            }
-            return None;
+            // 保留潜在未收全帧起点，同时继续向后试探，防止伪帧头截停后方已完整到达的真帧
+            earliest_pending.get_or_insert(start);
+            cursor = start + 1;
+            continue;
         }
 
         let expected_sum = checksum(&slice[..total - 1]);
         let actual_sum = slice[total - 1];
         if expected_sum == actual_sum {
             let frame = ResponseFrame {
-                addr: slice[2],
-                cmd: slice[3],
+                addr,
+                cmd,
                 data: slice[5..5 + len].to_vec(),
             };
             buf.drain(..start + total);
@@ -144,7 +155,11 @@ pub fn pop_response_frame(buf: &mut Vec<u8>, bad_checksums: &mut usize) -> Optio
         cursor = start + 1;
     }
 
-    if cursor > 0 {
+    if let Some(keep_from) = earliest_pending {
+        if keep_from > 0 {
+            buf.drain(..keep_from);
+        }
+    } else if !buf.is_empty() {
         let keep_from = if buf.last() == Some(&FRAME_HEAD[0]) {
             buf.len() - 1
         } else {
@@ -205,6 +220,12 @@ pub struct Ch9329Device {
 
 impl Ch9329Device {
     pub fn open(port_path: &str, baud: u32, addr: u8, timeout: Duration) -> Result<Self> {
+        if baud == 0 {
+            bail!("串口波特率必须大于 0");
+        }
+        if timeout.is_zero() {
+            bail!("串口响应超时时间必须大于 0ms");
+        }
         let read_timeout = timeout.clamp(Duration::from_millis(1), Duration::from_millis(50));
         let mut port = serialport::new(port_path, baud)
             .data_bits(DataBits::Eight)
@@ -346,10 +367,9 @@ impl Ch9329Device {
                         );
                     }
                     buf.extend_from_slice(&chunk[..n]);
-                    while let Some(resp) = pop_response_frame(&mut buf, &mut bad_checksums) {
-                        if !addr_matches(self.addr, resp.addr) {
-                            continue;
-                        }
+                    if let Some(resp) =
+                        pop_response_frame(&mut buf, self.addr, cmd, &mut bad_checksums)
+                    {
                         let ok_cmd = cmd | 0x80;
                         let err_cmd = cmd | 0xC0;
                         if resp.cmd == ok_cmd {
@@ -405,7 +425,7 @@ mod tests {
             0x57, 0xAB, 0x00, 0x81, 0x08, 0x30, 0x01, 0x01, 0x00, 0x46, 0x00, 0x00, 0x00, 0x03,
         ];
         let mut bad = 0;
-        let parsed = pop_response_frame(&mut raw_resp, &mut bad).unwrap();
+        let parsed = pop_response_frame(&mut raw_resp, 0x00, CMD_GET_INFO, &mut bad).unwrap();
         assert_eq!(bad, 0);
         assert_eq!(parsed.cmd, 0x81);
         assert!(raw_resp.is_empty());
@@ -420,18 +440,27 @@ mod tests {
     }
 
     #[test]
-    fn resync_past_fake_header_and_noise() {
-        // 前置噪声中混入伪帧头 57 AB（校验失败），后紧跟真实有效响应帧
+    fn resync_past_fake_header_and_large_len_noise() {
+        // 前置噪声包含大 LEN=255 伪帧头、撞上合法 cmd/addr 但 LEN=50 的未完伪帧头以及校验错伪帧，后紧跟真实 7 字节 ACK
         let mut stream = vec![
-            0x00, 0x57, 0xAB, 0x00, 0x82, 0x01, 0x00, 0xFF, // 伪帧（错误 checksum 0xFF）
-            0x57, 0xAB, 0x00, 0x82, 0x01, 0x00, 0x85, // 真实帧
+            0x00, 0x57, 0xAB, 0x99, 0x99, 0xFF, // 非法 cmd/addr + LEN=255 伪帧头
+            0x57, 0xAB, 0x00, 0x82, 0x32, 0x00, // 合法 cmd/addr + LEN=50 的截断伪帧头
+            0x57, 0xAB, 0x00, 0x82, 0x01, 0x00, 0xFF, // 校验失败伪帧
+            0x57, 0xAB, 0x00, 0x82, 0x01, 0x00, 0x85, // 真实有效 ACK 帧
         ];
         let mut bad = 0;
-        let parsed = pop_response_frame(&mut stream, &mut bad).unwrap();
+        let parsed =
+            pop_response_frame(&mut stream, 0x00, CMD_SEND_KB_GENERAL_DATA, &mut bad).unwrap();
         assert_eq!(bad, 1);
         assert_eq!(parsed.cmd, 0x82);
         assert_eq!(parsed.data, vec![0x00]);
         assert!(stream.is_empty());
+    }
+
+    #[test]
+    fn open_rejects_zero_baud_and_zero_timeout() {
+        assert!(Ch9329Device::open("/dev/null", 0, 0, Duration::from_millis(100)).is_err());
+        assert!(Ch9329Device::open("/dev/null", 9600, 0, Duration::ZERO).is_err());
     }
 
     #[test]

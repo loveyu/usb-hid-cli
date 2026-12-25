@@ -134,6 +134,32 @@ fn unique_temp_path(target: &Path) -> Result<PathBuf> {
 }
 
 impl AppConfig {
+    /// 统一配置契约校验（在 load 与 save 共享，避免无效配置落盘或生效）
+    pub fn validate(&self) -> Result<()> {
+        if self.port.trim().is_empty() {
+            bail!("配置文件中的串口路径 port 不能为空");
+        }
+        if self.baud == 0 {
+            bail!("配置文件中的串口波特率 baud 必须大于 0");
+        }
+        if self.timeout_ms == 0 {
+            bail!("配置文件中的串口超时 timeout_ms 必须大于 0");
+        }
+        for entry in &self.tokens {
+            if entry.name.trim().is_empty() {
+                bail!("配置文件中存在空名称的 Token 条目");
+            }
+            let hex = entry.sha256.trim();
+            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                bail!(
+                    "配置文件中 Token {:?} 的 sha256 格式无效（需为 64 位十六进制字符串）",
+                    entry.name
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
             bail!(
@@ -143,12 +169,15 @@ impl AppConfig {
         }
         let content = fs::read_to_string(path)
             .with_context(|| format!("读取配置文件失败: {}", path.display()))?;
-        toml::from_str(&content)
-            .with_context(|| format!("解析配置文件失败: {}", path.display()))
+        let cfg: Self = toml::from_str(&content)
+            .with_context(|| format!("解析配置文件失败: {}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// 原子落盘：同目录创建 0600 唯一临时文件 -> write_all -> sync_all -> rename 替换
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.validate()?;
         let parent = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
@@ -316,5 +345,41 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.add_token("dup").unwrap();
         assert!(cfg.add_token("dup").is_err());
+    }
+
+    #[test]
+    fn load_rejects_malformed_token_hash() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "port = \"/dev/ttyACM0\"\n[[tokens]]\nname = \"bad\"\nsha256 = \"not-a-valid-hash\"\n",
+        )
+        .unwrap();
+        assert!(AppConfig::load(&cfg_path).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_invalid_serial_settings() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let bad_baud = AppConfig {
+            baud: 0,
+            ..Default::default()
+        };
+        assert!(bad_baud.save(&cfg_path).is_err());
+
+        let bad_timeout = AppConfig {
+            timeout_ms: 0,
+            ..Default::default()
+        };
+        assert!(bad_timeout.save(&cfg_path).is_err());
+
+        let bad_port = AppConfig {
+            port: "   ".to_string(),
+            ..Default::default()
+        };
+        assert!(bad_port.save(&cfg_path).is_err());
     }
 }

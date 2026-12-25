@@ -32,9 +32,16 @@ pub fn parse_key_combo(expr: &str) -> Result<KeyAction> {
         });
     }
 
-    let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+    let (prefix, trailing_plus) = match trimmed.strip_suffix("++") {
+        Some(rest) if !rest.is_empty() => (rest, true),
+        _ => (trimmed, false),
+    };
+    let mut parts: Vec<&str> = prefix.split('+').map(str::trim).collect();
     if parts.iter().any(|p| p.is_empty()) {
         bail!("无效的组合键格式: {expr}");
+    }
+    if trailing_plus {
+        parts.push("+");
     }
 
     // 多媒体键不允许与普通键盘修饰键混用
@@ -262,12 +269,21 @@ mod tests {
             parse_key_combo("volup").unwrap(),
             KeyAction::Media([0x01, 0x00, 0x00])
         );
+        assert_eq!(
+            parse_key_combo("ctrl++").unwrap(),
+            KeyAction::Standard {
+                modifier: MOD_LCTRL | MOD_LSHIFT,
+                keys: [0x2E, 0, 0, 0, 0, 0],
+            }
+        );
     }
 
     #[test]
     fn reject_invalid_combos() {
         assert!(parse_key_combo("").is_err());
         assert!(parse_key_combo("ctrl+").is_err());
+        assert!(parse_key_combo("++").is_err());
+        assert!(parse_key_combo("ctrl+++").is_err());
         assert!(parse_key_combo("ctrl+volup").is_err());
         assert!(parse_key_combo("a+b+c+d+e+f+g").is_err());
         assert!(parse_key_combo("unknownkey").is_err());
