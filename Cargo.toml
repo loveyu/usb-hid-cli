@@ -1,0 +1,19 @@
+[package]
+name = "usb-hid-cli"
+version = "0.1.0"
+edition = "2024"
+description = "CLI tool with token authorization to trigger keyboard and mouse input via WCH CH9329/CH9329F USB HID simulator"
+license = "MIT"
+repository = "https://github.com/loveyu/usb-hid-cli"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive", "env"] }
+getrandom = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serialport = { version = "4.7", default-features = false }
+sha2 = "0.10"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3.15"

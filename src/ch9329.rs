@@ -1,0 +1,371 @@
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serialport::{ClearBuffer, DataBits, FlowControl, Parity, SerialPort, StopBits};
+
+pub const FRAME_HEAD: [u8; 2] = [0x57, 0xAB];
+
+pub const CMD_GET_INFO: u8 = 0x01;
+pub const CMD_SEND_KB_GENERAL_DATA: u8 = 0x02;
+pub const CMD_SEND_KB_MEDIA_DATA: u8 = 0x03;
+pub const CMD_SEND_MS_ABS_DATA: u8 = 0x04;
+pub const CMD_SEND_MS_REL_DATA: u8 = 0x05;
+
+/// 鼠标按键掩码（与设备 HID 描述符一致，支持 5 键）
+pub const MOUSE_BTN_NONE: u8 = 0x00;
+pub const MOUSE_BTN_LEFT: u8 = 0x01;
+pub const MOUSE_BTN_RIGHT: u8 = 0x02;
+pub const MOUSE_BTN_MIDDLE: u8 = 0x04;
+pub const MOUSE_BTN_BACK: u8 = 0x08;
+pub const MOUSE_BTN_FORWARD: u8 = 0x10;
+
+/// 绝对鼠标最大坐标值（12-bit: 0..=4095）
+pub const ABS_MAX_COORD: u16 = 4095;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub version_raw: u8,
+    pub usb_connected: bool,
+    pub num_lock: bool,
+    pub caps_lock: bool,
+    pub scroll_lock: bool,
+    pub is_ch9329f: bool,
+}
+
+impl DeviceInfo {
+    pub fn from_payload(data: &[u8]) -> Result<Self> {
+        if data.len() < 8 {
+            bail!(
+                "CMD_GET_INFO 响应长度不足：期望至少 8 字节，实际 {} 字节",
+                data.len()
+            );
+        }
+        let led = data[2];
+        Ok(Self {
+            version_raw: data[0],
+            usb_connected: data[1] == 0x01,
+            num_lock: (led & 0x01) != 0,
+            caps_lock: (led & 0x02) != 0,
+            scroll_lock: (led & 0x04) != 0,
+            is_ch9329f: data[4] == b'F',
+        })
+    }
+
+    pub fn version_string(&self) -> String {
+        if self.version_raw >= 0x30 {
+            let minor = self.version_raw - 0x30;
+            format!("V1.{minor} (0x{:02X})", self.version_raw)
+        } else {
+            format!("0x{:02X}", self.version_raw)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseFrame {
+    pub addr: u8,
+    pub cmd: u8,
+    pub data: Vec<u8>,
+}
+
+/// 构造 CH9329 串口协议帧：57 AB ADDR CMD LEN DATA... SUM
+pub fn build_frame(addr: u8, cmd: u8, data: &[u8]) -> Result<Vec<u8>> {
+    if data.len() > u8::MAX as usize {
+        bail!("协议数据长度超出 255 字节上限: {}", data.len());
+    }
+    let mut frame = Vec::with_capacity(6 + data.len());
+    frame.extend_from_slice(&FRAME_HEAD);
+    frame.push(addr);
+    frame.push(cmd);
+    frame.push(data.len() as u8);
+    frame.extend_from_slice(data);
+    let sum = checksum(&frame);
+    frame.push(sum);
+    Ok(frame)
+}
+
+pub fn checksum(bytes: &[u8]) -> u8 {
+    bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))
+}
+
+/// 从字节流中解析响应帧，自动跳过帧头前的杂散字节
+pub fn parse_response_frame(buf: &[u8]) -> Result<Option<ResponseFrame>> {
+    let Some(start) = buf.windows(2).position(|w| w == FRAME_HEAD) else {
+        return Ok(None);
+    };
+    let slice = &buf[start..];
+    if slice.len() < 6 {
+        return Ok(None);
+    }
+    let len = slice[4] as usize;
+    let total = 5 + len + 1;
+    if slice.len() < total {
+        return Ok(None);
+    }
+    let expected_sum = checksum(&slice[..total - 1]);
+    let actual_sum = slice[total - 1];
+    if expected_sum != actual_sum {
+        bail!(
+            "响应帧校验和错误：期望 0x{expected_sum:02X}，实际 0x{actual_sum:02X}"
+        );
+    }
+    Ok(Some(ResponseFrame {
+        addr: slice[2],
+        cmd: slice[3],
+        data: slice[5..5 + len].to_vec(),
+    }))
+}
+
+/// 将大范围相对位移或滚轮值拆分为每次最多 ±127 的步进序列
+pub fn split_rel_delta(mut delta: i32) -> Vec<i8> {
+    if delta == 0 {
+        return vec![0];
+    }
+    let mut steps = Vec::new();
+    while delta != 0 {
+        let step = delta.clamp(-127, 127) as i8;
+        steps.push(step);
+        delta -= step as i32;
+    }
+    steps
+}
+
+/// 将屏幕像素坐标换算到 CH9329 绝对坐标范围（0..=4095）
+pub fn scale_abs_coord(pos: u32, max_dim: u32) -> Result<u16> {
+    if max_dim == 0 {
+        bail!("屏幕分辨率宽高必须大于 0");
+    }
+    if pos >= max_dim {
+        return Ok(ABS_MAX_COORD);
+    }
+    if max_dim == 1 {
+        return Ok(0);
+    }
+    let scaled = (pos as u64 * ABS_MAX_COORD as u64) / (max_dim as u64 - 1);
+    Ok(scaled.min(ABS_MAX_COORD as u64) as u16)
+}
+
+fn describe_error_code(code: u8) -> &'static str {
+    match code {
+        0x00 => "成功",
+        0xE1 => "串口接收超时 (DEF_CMD_ERR_TIMEOUT)",
+        0xE2 => "帧头字节错误 (DEF_CMD_ERR_HEAD)",
+        0xE3 => "命令码无效 (DEF_CMD_ERR_CMD)",
+        0xE4 => "累加和校验失败 (DEF_CMD_ERR_SUM)",
+        0xE5 => "参数错误 (DEF_CMD_ERR_PARA)",
+        0xE6 => "命令执行失败 (DEF_CMD_ERR_OPERATE)",
+        _ => "未知错误码",
+    }
+}
+
+pub struct Ch9329Device {
+    port: Box<dyn SerialPort>,
+    addr: u8,
+    timeout: Duration,
+}
+
+impl Ch9329Device {
+    pub fn open(port_path: &str, baud: u32, addr: u8, timeout: Duration) -> Result<Self> {
+        let mut port = serialport::new(port_path, baud)
+            .data_bits(DataBits::Eight)
+            .parity(Parity::None)
+            .stop_bits(StopBits::One)
+            .flow_control(FlowControl::None)
+            .timeout(Duration::from_millis(50))
+            .open()
+            .with_context(|| format!("打开串口设备失败: {port_path} (baud={baud})"))?;
+
+        // CH343 等 USB 转串口在打开后显式置位 DTR/RTS 并等待片刻，确保首帧通信稳定
+        let _ = port.write_data_terminal_ready(true);
+        let _ = port.write_request_to_send(true);
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = port.clear(ClearBuffer::All);
+
+        Ok(Self {
+            port,
+            addr,
+            timeout,
+        })
+    }
+
+    pub fn get_info(&mut self) -> Result<DeviceInfo> {
+        let resp = self.transact(CMD_GET_INFO, &[])?;
+        DeviceInfo::from_payload(&resp.data)
+    }
+
+    pub fn send_keyboard(&mut self, modifier: u8, keys: [u8; 6]) -> Result<()> {
+        let payload = [
+            modifier, 0x00, keys[0], keys[1], keys[2], keys[3], keys[4], keys[5],
+        ];
+        self.transact_status(CMD_SEND_KB_GENERAL_DATA, &payload)
+    }
+
+    pub fn release_keyboard(&mut self) -> Result<()> {
+        self.send_keyboard(0, [0; 6])
+    }
+
+    pub fn send_media(&mut self, mask_bytes: [u8; 3]) -> Result<()> {
+        let payload = [0x02, mask_bytes[0], mask_bytes[1], mask_bytes[2]];
+        self.transact_status(CMD_SEND_KB_MEDIA_DATA, &payload)
+    }
+
+    pub fn release_media(&mut self) -> Result<()> {
+        self.send_media([0, 0, 0])
+    }
+
+    pub fn send_mouse_rel(&mut self, buttons: u8, dx: i8, dy: i8, wheel: i8) -> Result<()> {
+        let payload = [0x01, buttons, dx as u8, dy as u8, wheel as u8];
+        self.transact_status(CMD_SEND_MS_REL_DATA, &payload)
+    }
+
+    pub fn move_mouse_rel(&mut self, buttons: u8, mut dx: i32, mut dy: i32) -> Result<()> {
+        if dx == 0 && dy == 0 {
+            return self.send_mouse_rel(buttons, 0, 0, 0);
+        }
+        while dx != 0 || dy != 0 {
+            let sx = dx.clamp(-127, 127) as i8;
+            let sy = dy.clamp(-127, 127) as i8;
+            self.send_mouse_rel(buttons, sx, sy, 0)?;
+            dx -= sx as i32;
+            dy -= sy as i32;
+        }
+        Ok(())
+    }
+
+    pub fn scroll_mouse(&mut self, delta: i32) -> Result<()> {
+        for step in split_rel_delta(delta) {
+            self.send_mouse_rel(MOUSE_BTN_NONE, 0, 0, step)?;
+        }
+        Ok(())
+    }
+
+    pub fn send_mouse_abs(&mut self, buttons: u8, x: u16, y: u16, wheel: i8) -> Result<()> {
+        if x > ABS_MAX_COORD || y > ABS_MAX_COORD {
+            bail!("绝对坐标超出范围 0..={ABS_MAX_COORD}: ({x}, {y})");
+        }
+        let [x_lo, x_hi] = x.to_le_bytes();
+        let [y_lo, y_hi] = y.to_le_bytes();
+        let payload = [0x02, buttons, x_lo, x_hi, y_lo, y_hi, wheel as u8];
+        self.transact_status(CMD_SEND_MS_ABS_DATA, &payload)
+    }
+
+    pub fn release_all(&mut self) -> Result<()> {
+        self.release_keyboard()?;
+        self.release_media()?;
+        self.send_mouse_rel(MOUSE_BTN_NONE, 0, 0, 0)
+    }
+
+    fn transact_status(&mut self, cmd: u8, data: &[u8]) -> Result<()> {
+        let resp = self.transact(cmd, data)?;
+        if let Some(&status) = resp.data.first()
+            && status != 0x00
+        {
+            bail!(
+                "设备返回状态失败: 0x{status:02X} ({})",
+                describe_error_code(status)
+            );
+        }
+        Ok(())
+    }
+
+    fn transact(&mut self, cmd: u8, data: &[u8]) -> Result<ResponseFrame> {
+        let frame = build_frame(self.addr, cmd, data)?;
+        let _ = self.port.clear(ClearBuffer::Input);
+        self.port
+            .write_all(&frame)
+            .with_context(|| format!("写入串口命令 0x{cmd:02X} 失败"))?;
+        self.port.flush().context("刷新串口输出缓冲失败")?;
+
+        let deadline = Instant::now() + self.timeout;
+        let mut buf = Vec::with_capacity(64);
+        let mut chunk = [0u8; 64];
+
+        while Instant::now() < deadline {
+            match self.port.read(&mut chunk) {
+                Ok(0) => {}
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(resp) = parse_response_frame(&buf)? {
+                        let ok_cmd = cmd | 0x80;
+                        let err_cmd = cmd | 0xC0;
+                        if resp.cmd == ok_cmd {
+                            return Ok(resp);
+                        }
+                        if resp.cmd == err_cmd || (resp.cmd & 0xC0) == 0xC0 {
+                            let code = resp.data.first().copied().unwrap_or(0xFF);
+                            bail!(
+                                "设备拒绝命令 0x{cmd:02X}：响应 0x{:02X}，错误码 0x{code:02X} ({})",
+                                resp.cmd,
+                                describe_error_code(code)
+                            );
+                        }
+                        bail!(
+                            "收到非预期响应命令码：期望 0x{ok_cmd:02X}，实际 0x{:02X}",
+                            resp.cmd
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => return Err(e).context("读取串口响应失败"),
+            }
+        }
+
+        bail!(
+            "等待设备响应超时（命令 0x{cmd:02X}，超时 {}ms）",
+            self.timeout.as_millis()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_and_parse_get_info_frame() {
+        let frame = build_frame(0x00, CMD_GET_INFO, &[]).unwrap();
+        assert_eq!(frame, vec![0x57, 0xAB, 0x00, 0x01, 0x00, 0x03]);
+
+        // 来自 CH9329F 实机抓包
+        let raw_resp = [
+            0x57, 0xAB, 0x00, 0x81, 0x08, 0x30, 0x01, 0x01, 0x00, 0x46, 0x00, 0x00, 0x00, 0x03,
+        ];
+        let parsed = parse_response_frame(&raw_resp).unwrap().unwrap();
+        assert_eq!(parsed.cmd, 0x81);
+        let info = DeviceInfo::from_payload(&parsed.data).unwrap();
+        assert_eq!(info.version_raw, 0x30);
+        assert!(info.usb_connected);
+        assert!(info.num_lock);
+        assert!(!info.caps_lock);
+        assert!(!info.scroll_lock);
+        assert!(info.is_ch9329f);
+    }
+
+    #[test]
+    fn parse_response_skips_leading_noise_and_checks_sum() {
+        let noisy = [0x00, 0xFF, 0x57, 0xAB, 0x00, 0x82, 0x01, 0x00, 0x85];
+        let parsed = parse_response_frame(&noisy).unwrap().unwrap();
+        assert_eq!(parsed.cmd, 0x82);
+        assert_eq!(parsed.data, vec![0x00]);
+
+        let bad_sum = [0x57, 0xAB, 0x00, 0x82, 0x01, 0x00, 0x86];
+        assert!(parse_response_frame(&bad_sum).is_err());
+    }
+
+    #[test]
+    fn split_relative_delta_bounds() {
+        assert_eq!(split_rel_delta(0), vec![0]);
+        assert_eq!(split_rel_delta(300), vec![127, 127, 46]);
+        assert_eq!(split_rel_delta(-260), vec![-127, -127, -6]);
+    }
+
+    #[test]
+    fn scale_absolute_coordinates() {
+        assert_eq!(scale_abs_coord(0, 1920).unwrap(), 0);
+        assert_eq!(scale_abs_coord(1919, 1920).unwrap(), 4095);
+        assert_eq!(scale_abs_coord(1920, 1920).unwrap(), 4095);
+        assert_eq!(scale_abs_coord(960, 1920).unwrap(), 2048);
+        assert!(scale_abs_coord(10, 0).is_err());
+    }
+}
