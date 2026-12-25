@@ -75,6 +75,24 @@ pub fn parse_key_combo(expr: &str) -> Result<KeyAction> {
     Ok(KeyAction::Standard { modifier, keys })
 }
 
+/// 将文本转换为 HID 按键序列，折叠 Windows CRLF (\r\n) 为单次回车
+pub fn text_to_hid_strokes(text: &str, append_enter: bool) -> Result<Vec<(u8, u8)>> {
+    let mut strokes = Vec::with_capacity(text.len() + usize::from(append_enter));
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' && chars.peek() == Some(&'\n') {
+            chars.next();
+            strokes.push(char_to_hid('\n')?);
+            continue;
+        }
+        strokes.push(char_to_hid(ch)?);
+    }
+    if append_enter {
+        strokes.push(char_to_hid('\n')?);
+    }
+    Ok(strokes)
+}
+
 /// 将 US 键盘可打印 ASCII 字符及常见控制符转换为 (modifier, hid_keycode)
 pub fn char_to_hid(ch: char) -> Result<(u8, u8)> {
     let pair = match ch {
@@ -201,7 +219,7 @@ fn named_key_to_hid(lower: &str, original: &str) -> Result<(u8, u8)> {
         _ => {
             let mut chars = original.chars();
             if let (Some(ch), None) = (chars.next(), chars.next()) {
-                // 组合键中写 "ctrl+C" 时不额外附加 Shift；单独大写字母保持原始大小写
+                // 字母键名统一映射为无 Shift 的基础键码；需大写请使用 `shift+a` 或 `type`
                 if ch.is_ascii_alphabetic() {
                     return Ok((0, 0x04 + (ch.to_ascii_lowercase() as u8 - b'a')));
                 }
@@ -262,5 +280,21 @@ mod tests {
         assert_eq!(char_to_hid('!').unwrap(), (MOD_LSHIFT, 0x1E));
         assert_eq!(char_to_hid('\n').unwrap(), (0, 0x28));
         assert!(char_to_hid('中').is_err());
+    }
+
+    #[test]
+    fn crlf_folds_to_single_enter() {
+        let strokes = text_to_hid_strokes("a\r\nb\nc", true).unwrap();
+        assert_eq!(
+            strokes,
+            vec![
+                (0, 0x04), // a
+                (0, 0x28), // \r\n -> single Enter
+                (0, 0x05), // b
+                (0, 0x28), // \n -> Enter
+                (0, 0x06), // c
+                (0, 0x28), // append_enter
+            ]
+        );
     }
 }

@@ -67,8 +67,10 @@ usb-hid-cli mouse move-abs 960 540 --width 1920 --height 1080
 usb-hid-cli mouse click left
 usb-hid-cli mouse click left --double
 usb-hid-cli mouse click right
+usb-hid-cli mouse drag 200 0
+# Or multi-step drag (pass --button during move to keep the button held)
 usb-hid-cli mouse down left
-usb-hid-cli mouse move 200 0
+usb-hid-cli mouse move 200 0 --button left
 usb-hid-cli mouse up
 
 # Release all keys and buttons

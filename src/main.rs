@@ -15,7 +15,7 @@ use crate::ch9329::{
     MOUSE_BTN_NONE, MOUSE_BTN_RIGHT, scale_abs_coord,
 };
 use crate::config::{AppConfig, default_config_path};
-use crate::keymap::{KeyAction, char_to_hid, parse_key_combo};
+use crate::keymap::{KeyAction, parse_key_combo, text_to_hid_strokes};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -28,7 +28,7 @@ struct Cli {
     #[arg(short = 'c', long, env = "USB_HID_CONFIG", global = true)]
     config: Option<PathBuf>,
 
-    /// 授权 Token（用于所有触发硬件设备的命令）
+    /// 授权 Token（建议优先通过环境变量 USB_HID_TOKEN 传入，避免明文留存在命令行历史或进程参数中）
     #[arg(short = 't', long, env = "USB_HID_TOKEN", global = true)]
     token: Option<String>,
 
@@ -105,7 +105,7 @@ enum Commands {
         gap_ms: Option<u64>,
     },
 
-    /// 模拟鼠标移动、点击与滚轮
+    /// 模拟鼠标移动、点击、拖拽与滚轮
     Mouse {
         #[command(subcommand)]
         action: MouseCommands,
@@ -136,7 +136,7 @@ enum TokenCommands {
 
 #[derive(Debug, Subcommand)]
 enum MouseCommands {
-    /// 相对移动鼠标指针（大位移会自动拆分为多个 HID 报文）
+    /// 相对移动鼠标指针（大位移会自动拆分为多个 HID 报文；可指定 --button 保持按下移动）
     Move {
         /// X 轴相对位移（正向右，负向左）
         #[arg(allow_hyphen_values = true)]
@@ -145,6 +145,10 @@ enum MouseCommands {
         /// Y 轴相对位移（正向下，负向上）
         #[arg(allow_hyphen_values = true)]
         dy: i32,
+
+        /// 移动期间保持按下的鼠标按键（用于配合 down/up 拖拽）
+        #[arg(long, value_enum)]
+        button: Option<MouseButton>,
     },
 
     /// 绝对坐标移动鼠标（默认 0..=4095；提供 --width/--height 时按屏幕像素换算）
@@ -162,6 +166,29 @@ enum MouseCommands {
         /// 屏幕像素高度（与 --width 同时指定）
         #[arg(long)]
         height: Option<u32>,
+
+        /// 移动期间保持按下的鼠标按键
+        #[arg(long, value_enum)]
+        button: Option<MouseButton>,
+    },
+
+    /// 一步完成相对拖拽（按下指定按键 -> 相对移动 -> 松开按键）
+    Drag {
+        /// X 轴相对位移（正向右，负向左）
+        #[arg(allow_hyphen_values = true)]
+        dx: i32,
+
+        /// Y 轴相对位移（正向下，负向上）
+        #[arg(allow_hyphen_values = true)]
+        dy: i32,
+
+        /// 拖拽使用的鼠标按键（默认 left）
+        #[arg(long, value_enum, default_value_t = MouseButton::Left)]
+        button: MouseButton,
+
+        /// 按下后开始移动前的停顿时长（毫秒）
+        #[arg(long)]
+        hold_ms: Option<u64>,
     },
 
     /// 模拟鼠标点击或双击
@@ -179,7 +206,7 @@ enum MouseCommands {
         hold_ms: Option<u64>,
     },
 
-    /// 按下指定鼠标按键（保持按下状态，配合 move / up 实现拖拽）
+    /// 按下指定鼠标按键（保持按下状态；若需分步拖拽请搭配 `mouse move --button <键>` 与 `mouse up`）
     Down {
         #[arg(value_enum, default_value_t = MouseButton::Left)]
         button: MouseButton,
@@ -196,7 +223,7 @@ enum MouseCommands {
     },
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 enum MouseButton {
     Left,
     Right,
@@ -268,14 +295,8 @@ fn main() -> Result<()> {
             hold_ms,
             gap_ms,
         } => {
-            // 先完整校验所有字符，避免输入到一半因不支持的字符中断
-            let mut strokes = Vec::with_capacity(text.len() + usize::from(*enter));
-            for ch in text.chars() {
-                strokes.push(char_to_hid(ch)?);
-            }
-            if *enter {
-                strokes.push(char_to_hid('\n')?);
-            }
+            // 先完整校验所有字符并折叠 CRLF，避免输入到一半因不支持的字符中断
+            let strokes = text_to_hid_strokes(text, *enter)?;
 
             let (mut dev, cfg) = authorize_and_open(&cli, &cfg_path)?;
             let hold = Duration::from_millis(hold_ms.unwrap_or(cfg.key_hold_ms));
@@ -283,7 +304,10 @@ fn main() -> Result<()> {
             let total = strokes.len();
 
             for (idx, (modifier, code)) in strokes.into_iter().enumerate() {
-                dev.send_keyboard(modifier, [code, 0, 0, 0, 0, 0])?;
+                if let Err(err) = dev.send_keyboard(modifier, [code, 0, 0, 0, 0, 0]) {
+                    let _ = dev.release_keyboard();
+                    return Err(err);
+                }
                 if !hold.is_zero() {
                     thread::sleep(hold);
                 }
@@ -331,7 +355,10 @@ fn handle_init(cli: &Cli, cfg_path: &Path, force: bool, token_name: &str) -> Res
     cfg.save(cfg_path)?;
 
     println!("已初始化配置: {}", cfg_path.display());
-    println!("默认串口: {} ({} bps, addr=0x{:02X})", cfg.port, cfg.baud, cfg.addr);
+    println!(
+        "默认串口: {} ({} bps, addr=0x{:02X})",
+        cfg.port, cfg.baud, cfg.addr
+    );
     println!("授权 Token（{token_name}，仅本次明文展示，请妥善保存）:");
     println!("{raw_token}");
     Ok(())
@@ -391,12 +418,16 @@ fn handle_ports() -> Result<()> {
 
 fn handle_mouse(dev: &mut Ch9329Device, cfg: &AppConfig, action: &MouseCommands) -> Result<()> {
     match action {
-        MouseCommands::Move { dx, dy } => dev.move_mouse_rel(MOUSE_BTN_NONE, *dx, *dy),
+        MouseCommands::Move { dx, dy, button } => {
+            let mask = button.map(MouseButton::mask).unwrap_or(MOUSE_BTN_NONE);
+            dev.move_mouse_rel(mask, *dx, *dy)
+        }
         MouseCommands::MoveAbs {
             x,
             y,
             width,
             height,
+            button,
         } => {
             let (abs_x, abs_y) = match (width, height) {
                 (Some(w), Some(h)) => (scale_abs_coord(*x, *w)?, scale_abs_coord(*y, *h)?),
@@ -411,7 +442,25 @@ fn handle_mouse(dev: &mut Ch9329Device, cfg: &AppConfig, action: &MouseCommands)
                 }
                 _ => bail!("--width 与 --height 必须同时指定"),
             };
-            dev.send_mouse_abs(MOUSE_BTN_NONE, abs_x, abs_y, 0)
+            let mask = button.map(MouseButton::mask).unwrap_or(MOUSE_BTN_NONE);
+            dev.send_mouse_abs(mask, abs_x, abs_y, 0)
+        }
+        MouseCommands::Drag {
+            dx,
+            dy,
+            button,
+            hold_ms,
+        } => {
+            let mask = button.mask();
+            let hold = Duration::from_millis(hold_ms.unwrap_or(cfg.key_hold_ms));
+            dev.send_mouse_rel(mask, 0, 0, 0)?;
+            if !hold.is_zero() {
+                thread::sleep(hold);
+            }
+            let move_res = dev.move_mouse_rel(mask, *dx, *dy);
+            let up_res = dev.send_mouse_rel(MOUSE_BTN_NONE, 0, 0, 0);
+            move_res?;
+            up_res
         }
         MouseCommands::Click {
             button,
@@ -474,4 +523,52 @@ fn authorize_and_open(cli: &Cli, cfg_path: &Path) -> Result<(Ch9329Device, AppCo
 
 fn on_off(flag: bool) -> &'static str {
     if flag { "ON" } else { "OFF" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_mouse_drag_and_move_with_button() {
+        let cli = Cli::try_parse_from(["usb-hid-cli", "mouse", "drag", "200", "-50"]).unwrap();
+        match cli.command {
+            Commands::Mouse {
+                action:
+                    MouseCommands::Drag {
+                        dx,
+                        dy,
+                        button,
+                        hold_ms,
+                    },
+            } => {
+                assert_eq!(dx, 200);
+                assert_eq!(dy, -50);
+                assert_eq!(button, MouseButton::Left);
+                assert_eq!(hold_ms, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli2 = Cli::try_parse_from([
+            "usb-hid-cli",
+            "mouse",
+            "move",
+            "100",
+            "0",
+            "--button",
+            "left",
+        ])
+        .unwrap();
+        match cli2.command {
+            Commands::Mouse {
+                action: MouseCommands::Move { dx, dy, button },
+            } => {
+                assert_eq!(dx, 100);
+                assert_eq!(dy, 0);
+                assert_eq!(button, Some(MouseButton::Left));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
 }

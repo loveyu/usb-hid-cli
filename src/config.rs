@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -121,6 +121,18 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn unique_temp_path(target: &Path) -> Result<PathBuf> {
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix)
+        .map_err(|e| anyhow::anyhow!("生成临时文件随机后缀失败: {e}"))?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let tmp_name = format!(".{file_name}.{}.tmp", encode_hex(&suffix));
+    Ok(target.with_file_name(tmp_name))
+}
+
 impl AppConfig {
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
@@ -135,35 +147,51 @@ impl AppConfig {
             .with_context(|| format!("解析配置文件失败: {}", path.display()))
     }
 
+    /// 原子落盘：同目录创建 0600 唯一临时文件 -> write_all -> sync_all -> rename 替换
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("创建配置目录失败: {}", parent.display()))?;
-        }
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(parent)
+            .with_context(|| format!("创建配置目录失败: {}", parent.display()))?;
+
         let content = toml::to_string_pretty(self).context("序列化配置失败")?;
+        let tmp_path = unique_temp_path(path)?;
 
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+        let write_result = (|| -> Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+
+            let mut file = opts
+                .open(&tmp_path)
+                .with_context(|| format!("创建临时配置文件失败: {}", tmp_path.display()))?;
+            file.write_all(content.as_bytes())
+                .with_context(|| format!("写入临时配置文件失败: {}", tmp_path.display()))?;
+            file.sync_all()
+                .with_context(|| format!("刷盘临时配置文件失败: {}", tmp_path.display()))?;
+            drop(file);
+
+            fs::rename(&tmp_path, path)
+                .with_context(|| format!("原子替换配置文件失败: {}", path.display()))?;
+
+            #[cfg(unix)]
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
         }
-
-        let mut file = opts
-            .open(path)
-            .with_context(|| format!("写入配置文件失败: {}", path.display()))?;
-        file.write_all(content.as_bytes())
-            .with_context(|| format!("写入配置内容失败: {}", path.display()))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("设置配置文件权限 0600 失败: {}", path.display()))?;
-        }
-
-        Ok(())
+        write_result
     }
 
     pub fn add_token(&mut self, name: &str) -> Result<String> {
@@ -184,6 +212,7 @@ impl AppConfig {
     }
 
     pub fn revoke_token(&mut self, name: &str) -> Result<()> {
+        let name = name.trim();
         let before = self.tokens.len();
         self.tokens.retain(|t| t.name != name);
         if self.tokens.len() == before {
@@ -195,14 +224,16 @@ impl AppConfig {
     /// 统一授权校验入口：必须提供有效 Token 才能访问硬件设备
     pub fn authorize<'a>(&'a self, supplied: Option<&str>) -> Result<&'a str> {
         if self.tokens.is_empty() {
-            bail!("当前配置中没有任何授权 Token，请先运行 `usb-hid-cli token create --name <名称>`");
+            bail!(
+                "当前配置中没有任何授权 Token，请先运行 `usb-hid-cli token create --name <名称>`"
+            );
         }
         let raw = supplied
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "缺少授权 Token：请通过 --token 或环境变量 USB_HID_TOKEN 提供有效 Token"
+                    "缺少授权 Token：请通过环境变量 USB_HID_TOKEN 或 --token 提供有效 Token"
                 )
             })?;
 
@@ -246,8 +277,38 @@ mod tests {
         assert!(loaded.authorize(Some("uhid_invalid")).is_err());
 
         let mut updated = loaded;
-        updated.revoke_token("cli-agent").unwrap();
+        updated.revoke_token(" cli-agent ").unwrap();
         assert!(updated.authorize(Some(&raw_token)).is_err());
+    }
+
+    #[test]
+    fn atomic_save_replaces_existing_file_with_0600_and_no_leftover_tmp() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(&cfg_path, "old").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let mut cfg = AppConfig::default();
+        cfg.add_token("t1").unwrap();
+        cfg.save(&cfg_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
     }
 
     #[test]

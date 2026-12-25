@@ -5,6 +5,10 @@ use anyhow::{Context, Result, bail};
 use serialport::{ClearBuffer, DataBits, FlowControl, Parity, SerialPort, StopBits};
 
 pub const FRAME_HEAD: [u8; 2] = [0x57, 0xAB];
+pub const BROADCAST_ADDR: u8 = 0xFF;
+
+/// 单次命令等待响应时的接收缓冲上限，防止故障串口持续吐噪声导致内存无界增长
+const MAX_RX_BUF_LEN: usize = 4096;
 
 pub const CMD_GET_INFO: u8 = 0x01;
 pub const CMD_SEND_KB_GENERAL_DATA: u8 = 0x02;
@@ -89,32 +93,66 @@ pub fn checksum(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))
 }
 
-/// 从字节流中解析响应帧，自动跳过帧头前的杂散字节
-pub fn parse_response_frame(buf: &[u8]) -> Result<Option<ResponseFrame>> {
-    let Some(start) = buf.windows(2).position(|w| w == FRAME_HEAD) else {
-        return Ok(None);
-    };
-    let slice = &buf[start..];
-    if slice.len() < 6 {
-        return Ok(None);
+/// 从接收缓冲中提取下一条校验通过的响应帧，支持跳过杂散字节与伪帧头 57 AB 重同步；
+/// 返回 `Some(frame)` 时会从 `buf` 中移除已消费字节，`bad_checksums` 记录跳过的校验失败次数。
+pub fn pop_response_frame(buf: &mut Vec<u8>, bad_checksums: &mut usize) -> Option<ResponseFrame> {
+    let mut cursor = 0usize;
+    while cursor + 1 < buf.len() {
+        let Some(rel) = buf[cursor..].windows(2).position(|w| w == FRAME_HEAD) else {
+            // 保留末尾可能属于下一个帧头的单字节 0x57
+            let keep_from = if buf.last() == Some(&FRAME_HEAD[0]) {
+                buf.len() - 1
+            } else {
+                buf.len()
+            };
+            buf.drain(..keep_from);
+            return None;
+        };
+
+        let start = cursor + rel;
+        let slice = &buf[start..];
+        if slice.len() < 6 {
+            if start > 0 {
+                buf.drain(..start);
+            }
+            return None;
+        }
+
+        let len = slice[4] as usize;
+        let total = 5 + len + 1;
+        if slice.len() < total {
+            if start > 0 {
+                buf.drain(..start);
+            }
+            return None;
+        }
+
+        let expected_sum = checksum(&slice[..total - 1]);
+        let actual_sum = slice[total - 1];
+        if expected_sum == actual_sum {
+            let frame = ResponseFrame {
+                addr: slice[2],
+                cmd: slice[3],
+                data: slice[5..5 + len].to_vec(),
+            };
+            buf.drain(..start + total);
+            return Some(frame);
+        }
+
+        // 遇到伪帧头 57 AB 时推进 1 字节继续重同步，避免被前置噪声直接打断
+        *bad_checksums += 1;
+        cursor = start + 1;
     }
-    let len = slice[4] as usize;
-    let total = 5 + len + 1;
-    if slice.len() < total {
-        return Ok(None);
+
+    if cursor > 0 {
+        let keep_from = if buf.last() == Some(&FRAME_HEAD[0]) {
+            buf.len() - 1
+        } else {
+            buf.len()
+        };
+        buf.drain(..keep_from);
     }
-    let expected_sum = checksum(&slice[..total - 1]);
-    let actual_sum = slice[total - 1];
-    if expected_sum != actual_sum {
-        bail!(
-            "响应帧校验和错误：期望 0x{expected_sum:02X}，实际 0x{actual_sum:02X}"
-        );
-    }
-    Ok(Some(ResponseFrame {
-        addr: slice[2],
-        cmd: slice[3],
-        data: slice[5..5 + len].to_vec(),
-    }))
+    None
 }
 
 /// 将大范围相对位移或滚轮值拆分为每次最多 ±127 的步进序列
@@ -167,12 +205,13 @@ pub struct Ch9329Device {
 
 impl Ch9329Device {
     pub fn open(port_path: &str, baud: u32, addr: u8, timeout: Duration) -> Result<Self> {
+        let read_timeout = timeout.clamp(Duration::from_millis(1), Duration::from_millis(50));
         let mut port = serialport::new(port_path, baud)
             .data_bits(DataBits::Eight)
             .parity(Parity::None)
             .stop_bits(StopBits::One)
             .flow_control(FlowControl::None)
-            .timeout(Duration::from_millis(50))
+            .timeout(read_timeout)
             .open()
             .with_context(|| format!("打开串口设备失败: {port_path} (baud={baud})"))?;
 
@@ -250,10 +289,25 @@ impl Ch9329Device {
         self.transact_status(CMD_SEND_MS_ABS_DATA, &payload)
     }
 
+    /// 依次尽力释放键盘、多媒体和鼠标三类按键，单步失败不阻断其余设备释放
     pub fn release_all(&mut self) -> Result<()> {
-        self.release_keyboard()?;
-        self.release_media()?;
-        self.send_mouse_rel(MOUSE_BTN_NONE, 0, 0, 0)
+        let mut first_err: Option<anyhow::Error> = None;
+        for res in [
+            self.release_keyboard().context("释放键盘按键失败"),
+            self.release_media().context("释放多媒体按键失败"),
+            self.send_mouse_rel(MOUSE_BTN_NONE, 0, 0, 0)
+                .context("释放鼠标按键失败"),
+        ] {
+            if let Err(err) = res
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn transact_status(&mut self, cmd: u8, data: &[u8]) -> Result<()> {
@@ -280,13 +334,22 @@ impl Ch9329Device {
         let deadline = Instant::now() + self.timeout;
         let mut buf = Vec::with_capacity(64);
         let mut chunk = [0u8; 64];
+        let mut bad_checksums = 0usize;
 
         while Instant::now() < deadline {
             match self.port.read(&mut chunk) {
                 Ok(0) => {}
                 Ok(n) => {
+                    if buf.len() + n > MAX_RX_BUF_LEN {
+                        bail!(
+                            "串口接收数据超出单次事务缓冲上限 ({MAX_RX_BUF_LEN}B)，疑似波特率或线路异常"
+                        );
+                    }
                     buf.extend_from_slice(&chunk[..n]);
-                    if let Some(resp) = parse_response_frame(&buf)? {
+                    while let Some(resp) = pop_response_frame(&mut buf, &mut bad_checksums) {
+                        if !addr_matches(self.addr, resp.addr) {
+                            continue;
+                        }
                         let ok_cmd = cmd | 0x80;
                         let err_cmd = cmd | 0xC0;
                         if resp.cmd == ok_cmd {
@@ -311,11 +374,21 @@ impl Ch9329Device {
             }
         }
 
+        if bad_checksums > 0 {
+            bail!(
+                "等待设备响应超时（命令 0x{cmd:02X}，超时 {}ms，期间丢弃 {bad_checksums} 帧校验失败数据）",
+                self.timeout.as_millis()
+            );
+        }
         bail!(
             "等待设备响应超时（命令 0x{cmd:02X}，超时 {}ms）",
             self.timeout.as_millis()
         )
     }
+}
+
+fn addr_matches(expected: u8, actual: u8) -> bool {
+    expected == BROADCAST_ADDR || actual == expected
 }
 
 #[cfg(test)]
@@ -328,11 +401,15 @@ mod tests {
         assert_eq!(frame, vec![0x57, 0xAB, 0x00, 0x01, 0x00, 0x03]);
 
         // 来自 CH9329F 实机抓包
-        let raw_resp = [
+        let mut raw_resp = vec![
             0x57, 0xAB, 0x00, 0x81, 0x08, 0x30, 0x01, 0x01, 0x00, 0x46, 0x00, 0x00, 0x00, 0x03,
         ];
-        let parsed = parse_response_frame(&raw_resp).unwrap().unwrap();
+        let mut bad = 0;
+        let parsed = pop_response_frame(&mut raw_resp, &mut bad).unwrap();
+        assert_eq!(bad, 0);
         assert_eq!(parsed.cmd, 0x81);
+        assert!(raw_resp.is_empty());
+
         let info = DeviceInfo::from_payload(&parsed.data).unwrap();
         assert_eq!(info.version_raw, 0x30);
         assert!(info.usb_connected);
@@ -343,14 +420,25 @@ mod tests {
     }
 
     #[test]
-    fn parse_response_skips_leading_noise_and_checks_sum() {
-        let noisy = [0x00, 0xFF, 0x57, 0xAB, 0x00, 0x82, 0x01, 0x00, 0x85];
-        let parsed = parse_response_frame(&noisy).unwrap().unwrap();
+    fn resync_past_fake_header_and_noise() {
+        // 前置噪声中混入伪帧头 57 AB（校验失败），后紧跟真实有效响应帧
+        let mut stream = vec![
+            0x00, 0x57, 0xAB, 0x00, 0x82, 0x01, 0x00, 0xFF, // 伪帧（错误 checksum 0xFF）
+            0x57, 0xAB, 0x00, 0x82, 0x01, 0x00, 0x85, // 真实帧
+        ];
+        let mut bad = 0;
+        let parsed = pop_response_frame(&mut stream, &mut bad).unwrap();
+        assert_eq!(bad, 1);
         assert_eq!(parsed.cmd, 0x82);
         assert_eq!(parsed.data, vec![0x00]);
+        assert!(stream.is_empty());
+    }
 
-        let bad_sum = [0x57, 0xAB, 0x00, 0x82, 0x01, 0x00, 0x86];
-        assert!(parse_response_frame(&bad_sum).is_err());
+    #[test]
+    fn address_matching_respects_broadcast() {
+        assert!(addr_matches(0x00, 0x00));
+        assert!(!addr_matches(0x00, 0x01));
+        assert!(addr_matches(BROADCAST_ADDR, 0x01));
     }
 
     #[test]
